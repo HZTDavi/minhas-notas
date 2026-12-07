@@ -19,3 +19,4 @@ android-app/android/capacitor-cordova-android-plugins/build/
 dist/
 publicar/
 .firebase/
+android-app/keystore/

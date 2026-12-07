@@ -1,5 +1,10 @@
 apply plugin: 'com.android.application'
 
+// Chave própria do app (android-app/keystore/, fora do Git). Sem ela, usa a chave de debug do PC.
+def keystoreProps = new Properties()
+def keystoreArq = rootProject.file('../keystore/keystore.properties')
+if (keystoreArq.exists()) keystoreArq.withInputStream { keystoreProps.load(it) }
+
 android {
     namespace "app.minhasnotas.notas"
     compileSdk rootProject.ext.compileSdkVersion
@@ -16,8 +21,22 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        propria {
+            if (keystoreProps['storeFile']) {
+                storeFile     rootProject.file('../' + keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias      keystoreProps['keyAlias']
+                keyPassword   keystoreProps['keyPassword']
+            }
+        }
+    }
     buildTypes {
+        debug {
+            if (keystoreProps['storeFile']) signingConfig signingConfigs.propria
+        }
         release {
+            if (keystoreProps['storeFile']) signingConfig signingConfigs.propria
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
