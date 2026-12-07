@@ -2,7 +2,7 @@
  * PC (Linux/Windows): o servidor baixa o pacote novo, troca só os arquivos do programa (as notas ficam) e reinicia.
  * Celular: abre o download do APK novo; o Android pede para tocar em "Atualizar".
  */
-const VERSAO_APP = '1.4.1';
+const VERSAO_APP = '1.5.0';
 (function () {
   'use strict';
   const SITE = 'https://minhas-notas-22fae.web.app';

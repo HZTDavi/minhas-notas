@@ -2,6 +2,7 @@
 dados.json
 notificados.json
 config.json
+conexao.json
 *.tmp
 .janela/
 

@@ -82,7 +82,7 @@ const normal = n => ({ tipo: 'texto', titulo: '', texto: '', cor: '', fixada: fa
       if (ocupado) return publicar(); ocupado = true;
       try {
         await juntarProprio();
-        await db('aparelhos/' + C.meuId, 'PUT', { nome: C.meuNome || nomePadrao(), tipo: NATIVO ? 'celular' : 'pc', atualizado: { '.sv': 'timestamp' },
+        await db('aparelhos/' + C.meuId, 'PUT', { nome: C.meuNome || nomePadrao(), tipo: NATIVO ? 'celular' : 'pc', atualizado: { '.sv': 'timestamp' }, tela: !!C.tela,
           notas: comoMapa(estado.notas), marcadores: estado.marcadores || [] });
         publicados = new Set(estado.notas.map(n => n.id)); C.publicados = [...publicados]; gravar(C); atualizarBotao();
       } catch (e) { console.warn('publicar', e); } finally { ocupado = false; }
@@ -94,7 +94,7 @@ const normal = n => ({ tipo: 'texto', titulo: '', texto: '', cor: '', fixada: fa
   async function aparelhos() {
     const d = await db('aparelhos', 'GET', undefined, '&shallow=true') || {};
     const lista = [];
-    for (const id of Object.keys(d)) { try { const [nome, tipo, atualizado] = await Promise.all(['nome', 'tipo', 'atualizado'].map(k => db('aparelhos/' + id + '/' + k))); lista.push({ id, nome, tipo, atualizado }); } catch (e) {} }
+    for (const id of Object.keys(d)) { try { const [nome, tipo, atualizado, tela] = await Promise.all(['nome', 'tipo', 'atualizado', 'tela'].map(k => db('aparelhos/' + id + '/' + k))); lista.push({ id, nome, tipo, atualizado, tela }); } catch (e) {} }
     return lista.sort((a, b) => (a.id === C.meuId ? -1 : b.id === C.meuId ? 1 : (a.nome || '').localeCompare(b.nome || '')));
   }
   async function ver(id, nome) {
@@ -142,19 +142,79 @@ const normal = n => ({ tipo: 'texto', titulo: '', texto: '', cor: '', fixada: fa
   async function criar(nome) {
     C.codigo = gerarCodigo(); C.meuNome = nome || nomePadrao(); gravar(C); publicados = new Set();
     // publica já (sem esperar), para o código funcionar no outro aparelho na hora
-    await db('aparelhos/' + C.meuId, 'PUT', { nome: C.meuNome, tipo: NATIVO ? 'celular' : 'pc', atualizado: { '.sv': 'timestamp' }, notas: comoMapa(estado.notas), marcadores: estado.marcadores || [] });
-    publicados = new Set(estado.notas.map(n => n.id)); C.publicados = [...publicados]; gravar(C); atualizarBotao(); return C.codigo; }
+    await db('aparelhos/' + C.meuId, 'PUT', { nome: C.meuNome, tipo: NATIVO ? 'celular' : 'pc', atualizado: { '.sv': 'timestamp' }, tela: !!C.tela, notas: comoMapa(estado.notas), marcadores: estado.marcadores || [] });
+    publicados = new Set(estado.notas.map(n => n.id)); C.publicados = [...publicados]; gravar(C); atualizarBotao(); avisarServidor(); return C.codigo; }
   async function entrar(codigo, nome) {
     const cod = limpar(codigo); if (cod.length !== 16) throw new Error('O código tem 16 letras e números');
     const antigo = C.codigo; C.codigo = cod;
     let d; try { d = await db('aparelhos', 'GET', undefined, '&shallow=true'); } catch (e) { C.codigo = antigo; throw new Error('Sem conexão com a internet'); }
     if (!d) { C.codigo = antigo; throw new Error('Código não encontrado. Confira as letras.'); }
-    C.meuNome = nome || nomePadrao(); gravar(C); publicados = new Set(); publicar(); return true;
+    C.meuNome = nome || nomePadrao(); gravar(C); publicados = new Set(); publicar(); avisarServidor(); return true;
   }
   async function desconectar() {
     if (estado.vendo) voltar();
-    try { await db('aparelhos/' + C.meuId, 'DELETE'); } catch (e) {}
-    delete C.codigo; delete C.publicados; publicados = new Set(); gravar(C); atualizarBotao();
+    try { await Promise.all(['aparelhos/', 'telas/', 'pedidos/'].map(p => db(p + C.meuId, 'DELETE'))); } catch (e) {}
+    delete C.codigo; delete C.publicados; publicados = new Set(); gravar(C); atualizarBotao(); avisarServidor();
+  }
+
+  // ── ver a tela de outro PC ──
+  // Este aparelho grava um pedido em pedidos/<id do PC>; o servidor daquele PC (servidor.py) tira o print
+  // e grava em telas/<id do PC>. Só PCs com "Permitir ver a tela" ligado respondem com a imagem.
+  async function avisarServidor() {   // o servidor do PC precisa do código para ouvir os pedidos
+    if (NATIVO) return;
+    try { const r = await fetch('/api/conexao', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ databaseURL: configurada() ? CFG.databaseURL : '', codigo: C.codigo || '', meuId: C.meuId, nome: C.meuNome || nomePadrao() }) });
+      if (r.ok) { const d = await r.json(); if (!!d.permitir_tela !== !!C.tela) { C.tela = !!d.permitir_tela; gravar(C); publicar(); } }
+    } catch (e) {}
+  }
+  async function permitirTela(sim) {
+    const r = await fetch('/api/conexao', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ permitir_tela: !!sim }) });
+    if (!r.ok) throw new Error();
+    C.tela = !!sim; gravar(C); publicar();
+  }
+  let fecharTela = null;
+  function verTela(id, nome) {
+    const modal = $('#modal'), ed = $('#editor');
+    pintarCor(ed, ''); ed.removeAttribute('data-cor'); modal.hidden = false;
+    let vivo = true, timer = null;
+    const fechar = () => { vivo = false; clearTimeout(timer); modal.hidden = true; modal.removeEventListener('mousedown', fora); fecharDialogoAtual = null; fecharTela = null; render(); };
+    const fora = e => { if (e.target === modal) fechar(); };
+    modal.addEventListener('mousedown', fora); fecharDialogoAtual = fechar; fecharTela = fechar;
+    const img = el('img', { class: 'print-tela', alt: 'Tela de ' + nome, title: 'Toque para ampliar', hidden: true });
+    img.onclick = () => img.classList.toggle('real');
+    const status = el('small', { class: 'status' }, 'Pedindo o print…');
+    const tirar = el('button', { class: 'link' }, '🔄 Tirar de novo');
+    const mostrar = t => { if (t && t.img) { img.src = 'data:' + (t.mime || 'image/jpeg') + ';base64,' + t.img; img.hidden = false; } };
+    async function pedir() {
+      clearTimeout(timer); tirar.disabled = true; status.textContent = 'Pedindo o print…';
+      const quando = Date.now(), limite = quando + 40000;
+      try { await db('pedidos/' + id, 'PUT', { de: C.meuId, nome: C.meuNome || nomePadrao(), quando }); }
+      catch (e) { status.textContent = 'Não consegui pedir. Tem internet?'; tirar.disabled = false; return; }
+      const esperar = async () => {
+        if (!vivo) return;
+        try {
+          const t = await db('telas/' + id);
+          if (t && t.pedido === quando) {
+            tirar.disabled = false;
+            if (t.erro === 'desligado') { status.textContent = `${nome} não permite ver a tela. Ligue em ⋮ > Conectar aparelhos, naquele PC.`; return; }
+            if (t.erro || !t.img) { status.textContent = 'O PC recebeu o pedido mas não conseguiu tirar o print (tela bloqueada?).'; return; }
+            mostrar(t); status.textContent = 'Print de agora (' + new Date(t.quando || Date.now()).toLocaleTimeString('pt-BR') + ')'; return;
+          }
+        } catch (e) {}
+        if (Date.now() > limite) { tirar.disabled = false; status.textContent = `${nome} não respondeu. Ele está ligado, com internet e com o Minhas Notas instalado?`; return; }
+        if (Date.now() - quando > 10000) status.textContent = 'Esperando o PC responder…';
+        timer = setTimeout(esperar, 2000);
+      };
+      timer = setTimeout(esperar, 2500);
+    }
+    tirar.onclick = pedir;
+    ed.replaceChildren(el('div', { class: 'dialogo config tela-remota' },
+      el('div', { class: 'area' }, el('h2', {}, '🖥 Tela de ' + nome), img, status,
+        el('small', { class: 'dica' }, 'Toque na imagem para ver em tamanho real.')),
+      el('div', { class: 'acoes' }, tirar, el('button', { onclick: fechar }, 'Fechar'))));
+    // mostra o último print enquanto chega o novo
+    db('telas/' + id).then(t => { if (vivo && img.hidden && t && t.img) mostrar(t); }).catch(() => {});
+    pedir();
   }
 
   // ── interface ──
@@ -177,6 +237,10 @@ const normal = n => ({ tipo: 'texto', titulo: '', texto: '', cor: '', fixada: fa
       caixa.replaceChildren(el('h4', {}, 'Ver notas de…'), ...lista.map(a => el('button', { class: 'opcao' + ((estado.vendo ? estado.vendo.id : C.meuId) === a.id ? ' sel' : ''),
         onclick: () => { fecharPop(); a.id === C.meuId ? voltar() : ver(a.id, a.nome); } },
         el('span', {}, icone(a.tipo) + ' ' + (a.nome || 'Aparelho') + (a.id === C.meuId ? ' (este)' : '')), el('small', {}, tempo(a.atualizado)))),
+        ...(() => { const pcs = lista.filter(a => a.id !== C.meuId && a.tipo === 'pc');
+          return pcs.length ? [el('h4', {}, 'Ver tela de…'), ...pcs.map(a => el('button', { class: 'opcao' + (a.tela ? '' : ' apagada'),
+            onclick: () => { fecharPop(); verTela(a.id, a.nome || 'PC'); } },
+            el('span', {}, '🖥 ' + (a.nome || 'PC')), el('small', {}, a.tela ? 'tirar print' : 'não permitido')))] : []; })(),
         el('button', { class: 'opcao', onclick: () => { fecharPop(); dialogo(); } }, el('span', {}, '⚙ Conectar aparelhos…')));
     } catch (e) { caixa.replaceChildren(el('p', { class: 'carregando' }, 'Sem conexão com a internet.')); }
   }
@@ -196,8 +260,15 @@ const normal = n => ({ tipo: 'texto', titulo: '', texto: '', cor: '', fixada: fa
         el('div', { class: 'codigo-grande' }, formatar(C.codigo)),
         el('div', { class: 'campo' }, el('button', { class: 'link', onclick: () => { navigator.clipboard?.writeText(formatar(C.codigo)); aviso('Código copiado'); } }, 'Copiar código')),
         el('div', { class: 'campo' }, el('span', {}, 'Nome deste aparelho'), nome,
-          el('button', { class: 'link', onclick: () => { C.meuNome = nome.value.trim() || nomePadrao(); gravar(C); publicar(); atualizarBotao(); aviso('Nome salvo'); } }, 'Salvar')),
+          el('button', { class: 'link', onclick: () => { C.meuNome = nome.value.trim() || nomePadrao(); gravar(C); publicar(); avisarServidor(); atualizarBotao(); aviso('Nome salvo'); } }, 'Salvar')),
         el('p', { class: 'nota-privacidade' }, 'Cada aparelho continua com as próprias notas. Use o botão do topo para trocar de aparelho. Quem não tiver o código não vê nada.'),
+        NATIVO ? null : (() => {
+          const caixa = el('input', { type: 'checkbox', checked: !!C.tela });
+          caixa.onchange = async () => { try { await permitirTela(caixa.checked); aviso(caixa.checked ? 'Os outros aparelhos já podem ver a tela deste PC' : 'Ninguém mais vê a tela deste PC'); }
+            catch (e) { caixa.checked = !caixa.checked; aviso('Não consegui mudar (o Minhas Notas está ligado neste PC?)'); } };
+          return el('div', { class: 'campo-tela' }, el('label', {}, caixa, el('span', {}, 'Permitir que os outros aparelhos vejam a tela deste PC')),
+            el('small', { class: 'dica' }, 'Eles pedem um print pelo botão do topo, mesmo com esta janela fechada (o PC precisa estar ligado). Cada print aparece como notificação aqui. Cuidado: o print mostra tudo o que estiver na tela, e quem tiver o código pode pedir.'));
+        })(),
         el('div', { class: 'campo' }, el('button', { class: 'link perigo', onclick: async () => { await desconectar(); fechar(); aviso('Aparelho desconectado'); } }, 'Desconectar este aparelho')));
     } else {
       const cod = el('input', { placeholder: 'XXXX-XXXX-XXXX-XXXX', maxlength: 19, spellcheck: false, autocapitalize: 'characters' });
@@ -216,7 +287,7 @@ const normal = n => ({ tipo: 'texto', titulo: '', texto: '', cor: '', fixada: fa
       el('div', { class: 'acoes' }, el('button', { onclick: fechar }, 'Fechar'))));
   }
 
-  window.Nuvem = { conectado, configurada, publicar, salvarRemoto, juntar: juntarProprio, dialogo, menuAparelhos, atualizarBotao, ver, voltar };
-  // ao abrir: junta o que mudou fora e publica a versão atual
-  setTimeout(() => { atualizarBotao(); if (conectado()) publicar(); }, 1500);
+  window.Nuvem = { conectado, configurada, publicar, salvarRemoto, juntar: juntarProprio, dialogo, menuAparelhos, atualizarBotao, ver, voltar, verTela };
+  // ao abrir: avisa o servidor do PC, junta o que mudou fora e publica a versão atual
+  setTimeout(async () => { atualizarBotao(); await avisarServidor(); if (conectado()) publicar(); }, 1500);
 })();

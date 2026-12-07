@@ -23,6 +23,7 @@ WEB = os.path.join(PASTA, "web")
 DADOS = os.path.join(PASTA, "dados.json")
 NOTIFICADOS = os.path.join(PASTA, "notificados.json")
 CONFIG = os.path.join(PASTA, "config.json")
+CONEXAO = os.path.join(PASTA, "conexao.json")   # código da conexão entre aparelhos (o app manda) + "ver tela" ligado?
 HOST, PORTA = "127.0.0.1", 8765
 SONS = "/usr/share/sounds/freedesktop/stereo"
 SONS_DISPONIVEIS = {
@@ -333,6 +334,100 @@ def verificar_lembretes():
         time.sleep(20)
 
 
+# ---------- ver a tela deste PC de outro aparelho ----------
+# O app (nuvem.js) manda para cá o código da conexão. Outro aparelho grava um pedido em
+# espacos/<código>/pedidos/<meuId>; este PC tira o print e grava em espacos/<código>/telas/<meuId>.
+# Só funciona se "Permitir ver a tela deste PC" estiver ligado (desligado por padrão).
+SCRIPT_PRINT = r"""
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -Namespace MN -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+[MN.Dpi]::SetProcessDPIAware() | Out-Null
+$v = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap $v.Width, $v.Height
+$g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($v.Left, $v.Top, 0, 0, $bmp.Size); $g.Dispose()
+$esc = [Math]::Min(1.0, 2560 / $v.Width); $w = [int]($v.Width * $esc); $h = [int]($v.Height * $esc)
+$out = New-Object System.Drawing.Bitmap $w, $h
+$g2 = [System.Drawing.Graphics]::FromImage($out); $g2.InterpolationMode = 'HighQualityBicubic'; $g2.DrawImage($bmp, 0, 0, $w, $h); $g2.Dispose(); $bmp.Dispose()
+$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+$p = New-Object System.Drawing.Imaging.EncoderParameters 1
+$p.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), ([long]70)
+$ms = New-Object System.IO.MemoryStream; $out.Save($ms, $codec, $p); $out.Dispose()
+[Console]::Out.Write("$w $h " + [Convert]::ToBase64String($ms.ToArray()))
+"""
+
+
+def conexao():
+    return {"databaseURL": "", "codigo": "", "meuId": "", "nome": "", "permitir_tela": False, **ler_json(CONEXAO, {})}
+
+
+def tirar_print():
+    """Devolve (mime, base64, largura, altura) ou None."""
+    if WINDOWS:
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT_PRINT],
+                               timeout=40, check=False, capture_output=True, text=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            w, h, b64 = r.stdout.strip().split(" ", 2)
+            return "image/jpeg", b64, int(w), int(h)
+        except Exception as e:  # noqa: BLE001
+            print("Falha no print:", e, flush=True)
+            return None
+    # Linux: tenta as ferramentas comuns (no Wayland algumas são bloqueadas)
+    import base64
+    import tempfile
+    arq = os.path.join(tempfile.gettempdir(), "minhas-notas-tela.png")
+    for cmd in (["grim", arq], ["gnome-screenshot", "-f", arq], ["spectacle", "-b", "-n", "-o", arq],
+                ["scrot", "-o", arq], ["import", "-window", "root", arq]):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            if os.path.exists(arq):
+                os.remove(arq)
+            subprocess.run(cmd, timeout=20, check=False, capture_output=True)
+            if os.path.exists(arq) and os.path.getsize(arq) > 0:
+                with open(arq, "rb") as f:
+                    return "image/png", base64.b64encode(f.read()).decode("ascii"), 0, 0
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def nuvem(cx, caminho, metodo="GET", corpo=None):
+    url = f"{cx['databaseURL'].rstrip('/')}/espacos/{cx['codigo']}/{caminho}.json"
+    dados = None if corpo is None else json.dumps(corpo).encode("utf-8")
+    req = urllib.request.Request(url, data=dados, method=metodo,
+                                 headers={"Content-Type": "application/json", "User-Agent": "minhas-notas"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8") or "null")
+
+
+def vigiar_pedidos_de_tela():
+    while True:
+        cx = conexao()
+        try:
+            if cx["codigo"] and cx["meuId"] and cx["databaseURL"]:
+                pedido = nuvem(cx, f"pedidos/{cx['meuId']}")
+                if isinstance(pedido, dict) and pedido.get("quando"):
+                    nuvem(cx, f"pedidos/{cx['meuId']}", "DELETE")
+                    resposta = {"pedido": pedido["quando"], "quando": {".sv": "timestamp"}}
+                    foto = tirar_print() if cx["permitir_tela"] else None
+                    if not cx["permitir_tela"]:
+                        resposta["erro"] = "desligado"
+                    elif not foto:
+                        resposta["erro"] = "falhou"
+                    else:
+                        resposta.update(mime=foto[0], img=foto[1], w=foto[2], h=foto[3])
+                    nuvem(cx, f"telas/{cx['meuId']}", "PUT", resposta)
+                    if foto:
+                        quem = str(pedido.get("nome") or "outro aparelho")[:40]
+                        print(f"Print da tela enviado para {quem}", flush=True)
+                        threading.Thread(target=notificar, args=("🖥 Print da tela enviado", f"Para: {quem}"),
+                                         daemon=True).start()
+        except Exception as e:  # noqa: BLE001
+            print("Erro ao vigiar pedidos de tela:", e, flush=True)
+        time.sleep(4)
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=WEB, **kw)
@@ -368,6 +463,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, dados)
         if self.path.startswith("/api/config"):
             return self._json(200, {**config(), "sons": list(SONS_DISPONIVEIS)})
+        if self.path.startswith("/api/conexao"):
+            return self._json(200, {"permitir_tela": conexao()["permitir_tela"], "suporta_tela": True})
         return super().do_GET()
 
     def do_PUT(self):
@@ -395,6 +492,20 @@ class Handler(SimpleHTTPRequestHandler):
             with trava:
                 gravar_json(CONFIG, cfg)
             return self._json(200, {"ok": True})
+        if self.path.startswith("/api/conexao"):
+            try:
+                novo = self._corpo()
+            except Exception:  # noqa: BLE001
+                return self._json(400, {"erro": "dados inválidos"})
+            cx = conexao()
+            for k in ("databaseURL", "codigo", "meuId", "nome", "permitir_tela"):
+                if k in novo:
+                    cx[k] = novo[k]
+            if not str(cx["databaseURL"]).startswith("https://"):
+                cx["databaseURL"] = ""
+            with trava:
+                gravar_json(CONEXAO, cx)
+            return self._json(200, {"ok": True, "permitir_tela": cx["permitir_tela"]})
         return self._json(404, {"erro": "não encontrado"})
 
     def do_POST(self):
@@ -423,6 +534,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=verificar_lembretes, daemon=True).start()
+    threading.Thread(target=vigiar_pedidos_de_tela, daemon=True).start()
     print(f"Minhas Notas rodando em http://{HOST}:{PORTA}", flush=True)
     for tentativa in range(40):   # depois de uma atualização, a porta pode demorar um instante para soltar
         try:
